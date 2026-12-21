@@ -10,7 +10,8 @@ import torch.nn.functional as F
 from .config import ModelConfig
 
 if TYPE_CHECKING:
-    from .kv_cache import NaiveKVCache
+    from .core import BatchMetadata, RaggedBatch
+    from .kv_cache import NaiveKVCache, SlotKVCache
 
 
 class RMSNorm(nn.Module):
@@ -63,6 +64,20 @@ class RotaryEmbedding(nn.Module):
             positions: [B, T] integer token positions
         Returns:
             cos, sin: each [B, 1, T, head_dim] (broadcastable over heads)
+        """
+        cos = self.cos_cached[positions].unsqueeze(1).to(dtype)
+        sin = self.sin_cached[positions].unsqueeze(1).to(dtype)
+        return cos, sin
+
+    def get_cos_sin_1d(
+        self, positions: torch.Tensor, dtype: torch.dtype
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Look up cos/sin for flat 1-D ragged positions.
+
+        Args:
+            positions: [N_tokens] integer token positions
+        Returns:
+            cos, sin: each [N_tokens, 1, head_dim] (broadcastable over [N_tokens, num_heads, d])
         """
         cos = self.cos_cached[positions].unsqueeze(1).to(dtype)
         sin = self.sin_cached[positions].unsqueeze(1).to(dtype)
@@ -203,6 +218,103 @@ class Attention(nn.Module):
         attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, -1)
         return self.o_proj(attn_out)
 
+    def _sdpa_single(
+        self,
+        q: torch.Tensor,
+        k_full: torch.Tensor,
+        v_full: torch.Tensor,
+        past_len: int,
+    ) -> torch.Tensor:
+        """Run GQA/MQA attention for one unbatched request.
+
+        Args:
+            q:      [n_q, q_len, d]
+            k_full: [n_kv, kv_len, d]  (where kv_len = past_len + q_len)
+            v_full: [n_kv, kv_len, d]
+        Returns:
+            out:    [q_len, n_q, d]
+        """
+        q_len = q.shape[1]
+        kv_len = k_full.shape[1]
+
+        if self.num_kv_groups > 1:
+            k_attn = k_full.repeat_interleave(self.num_kv_groups, dim=0)
+            v_attn = v_full.repeat_interleave(self.num_kv_groups, dim=0)
+        else:
+            k_attn, v_attn = k_full, v_full
+
+        # Add dummy batch dim=1 for F.scaled_dot_product_attention: [1, n_q, L, d]
+        q_4d = q.unsqueeze(0)
+        k_4d = k_attn.unsqueeze(0)
+        v_4d = v_attn.unsqueeze(0)
+
+        if q_len == 1:
+            # Decode token attends to all kv_len past tokens -> no causal mask needed
+            out = F.scaled_dot_product_attention(q_4d, k_4d, v_4d, is_causal=False, scale=self.scale)
+        elif past_len == 0:
+            # Fresh prefill starting at position 0 -> standard lower-triangular causal mask
+            out = F.scaled_dot_product_attention(q_4d, k_4d, v_4d, is_causal=True, scale=self.scale)
+        else:
+            # Chunked prefill: query at offset i (abs pos past_len + i) attends to [0 .. past_len + i]
+            q_idx = torch.arange(past_len, kv_len, device=q.device)[:, None]  # [q_len, 1]
+            k_idx = torch.arange(0, kv_len, device=q.device)[None, :]         # [1, kv_len]
+            causal_mask = k_idx <= q_idx                                      # [q_len, kv_len]
+            out = F.scaled_dot_product_attention(
+                q_4d, k_4d, v_4d, attn_mask=causal_mask, scale=self.scale
+            )
+
+        return out.squeeze(0).transpose(0, 1)  # [q_len, n_q, d]
+
+    def forward_ragged(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        meta: BatchMetadata,
+        kv_cache: SlotKVCache,
+    ) -> torch.Tensor:
+        """Ragged 1-D attention mixing prefill, chunked prefill, and decode in one pass.
+
+        Shapes:
+            x:   [N_tokens, H]
+            cos: [N_tokens, 1, d]
+            sin: [N_tokens, 1, d]
+        Returns:
+            out: [N_tokens, H]
+        """
+        n_tokens = x.shape[0]
+
+        # 1. Single packed GEMM across ALL N tokens (zero padding!)
+        q = self.q_proj(x).view(n_tokens, self.num_q_heads, self.head_dim)
+        k = self.k_proj(x).view(n_tokens, self.num_kv_heads, self.head_dim)
+        v = self.v_proj(x).view(n_tokens, self.num_kv_heads, self.head_dim)
+
+        if self.q_norm is not None:
+            q = self.q_norm(q)
+        if self.k_norm is not None:
+            k = self.k_norm(k)
+
+        # 2. Single flat RoPE across all N tokens using each token's explicit position
+        q, k = apply_rope(q, k, cos, sin)
+
+        # 3. Per-request KV write + attention using CSR boundaries cu_seqlens_q
+        attn_out = torch.empty((n_tokens, self.num_q_heads, self.head_dim), dtype=q.dtype, device=q.device)
+        for i in range(meta.num_reqs):
+            start = meta.cu_seqlens_q[i]
+            end = meta.cu_seqlens_q[i + 1]
+            slot_idx = meta.slot_ids[i]
+            past_len = meta.past_lens[i]
+
+            q_i = q[start:end].transpose(0, 1)  # [n_q, q_len, d]
+            k_i = k[start:end].transpose(0, 1)  # [n_kv, q_len, d]
+            v_i = v[start:end].transpose(0, 1)  # [n_kv, q_len, d]
+
+            k_full, v_full = kv_cache.write_and_get(self.layer_id, slot_idx, past_len, k_i, v_i)
+            attn_out[start:end] = self._sdpa_single(q_i, k_full, v_full, past_len)
+
+        # 4. Single packed output projection across ALL N tokens
+        return self.o_proj(attn_out.reshape(n_tokens, self.num_q_heads * self.head_dim))
+
 
 class SwiGLUMLP(nn.Module):
     """Gated MLP: down_proj(SiLU(gate_proj(x)) * up_proj(x)).
@@ -236,6 +348,19 @@ class DecoderLayer(nn.Module):
         kv_cache: NaiveKVCache | None = None,
     ) -> torch.Tensor:
         x = x + self.self_attn(self.input_layernorm(x), cos, sin, kv_cache=kv_cache)
+        x = x + self.mlp(self.post_attention_layernorm(x))
+        return x
+
+    def forward_ragged(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        meta: BatchMetadata,
+        kv_cache: SlotKVCache,
+    ) -> torch.Tensor:
+        """All norms and SwiGLU MLP run in one flat [N_tokens, H] pass without padding."""
+        x = x + self.self_attn.forward_ragged(self.input_layernorm(x), cos, sin, meta, kv_cache)
         x = x + self.mlp(self.post_attention_layernorm(x))
         return x
 
@@ -290,6 +415,32 @@ class CausalLM(nn.Module):
             # Serving optimization: during prefill we only need logits for the last prompt token!
             return self.lm_head(x[:, -1, :])  # [B, vocab_size]
         return self.lm_head(x)  # [B, T, vocab_size]
+
+    @torch.inference_mode()
+    def forward_ragged(
+        self,
+        batch: RaggedBatch,
+        kv_cache: SlotKVCache,
+    ) -> torch.Tensor:
+        """Run one ragged forward pass across mixed prefill/decode requests.
+
+        Returns:
+            logits: [num_samples, vocab_size] ONLY for requests with `will_sample=True`
+                    (skipping intermediate prefill chunks completely).
+        """
+        meta = batch.metadata
+        x = self.embed_tokens(batch.input_ids)  # [N_tokens, H]
+        cos, sin = self.rotary.get_cos_sin_1d(batch.positions, dtype=x.dtype)  # [N_tokens, 1, d]
+
+        for layer in self.layers:
+            x = layer.forward_ragged(x, cos, sin, meta, kv_cache)
+
+        x = self.norm(x)  # [N_tokens, H]
+        if not meta.sample_token_indices:
+            return torch.empty((0, self.config.vocab_size), dtype=x.dtype, device=x.device)
+
+        idx = torch.tensor(meta.sample_token_indices, dtype=torch.long, device=x.device)
+        return self.lm_head(x.index_select(0, idx))  # [num_samples, V]
 
     @classmethod
     def from_hf_pretrained(

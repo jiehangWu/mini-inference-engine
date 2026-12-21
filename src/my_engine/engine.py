@@ -6,9 +6,11 @@ from dataclasses import dataclass
 import torch
 
 from .config import SamplingParams
-from .kv_cache import NaiveKVCache
+from .core import RaggedBatch, Request
+from .kv_cache import NaiveKVCache, SlotKVCache
 from .model import CausalLM
 from .sampler import sample_next_token
+from .scheduler import Scheduler, SchedulerConfig
 
 
 def sync_device(device: torch.device) -> None:
@@ -206,3 +208,135 @@ class BaselineEngine:
             total_ms=total_ms,
             per_step_ms=per_step_ms,
         )
+
+
+@dataclass(frozen=True)
+class StepStats:
+    """Telemetry from one iteration of ServingEngine.step()."""
+
+    step_idx: int
+    num_reqs: int
+    num_tokens: int
+    num_prefill_tokens: int
+    num_decode_tokens: int
+    num_sampled: int
+    step_ms: float
+    finished_req_ids: list[int]
+
+
+class ServingEngine:
+    """Milestone 1 engine combining continuous batching, ragged 1-D flattening, and chunked prefill."""
+
+    def __init__(
+        self,
+        model: CausalLM,
+        *,
+        max_batch_size: int = 16,
+        max_seq_len: int = 1024,
+        max_tokens_per_step: int = 256,
+    ) -> None:
+        self.model = model
+        self.model.eval()
+        self.config = model.config
+        self.device = next(model.parameters()).device
+        self.dtype = next(model.parameters()).dtype
+
+        self.kv_cache = SlotKVCache(
+            self.config,
+            max_batch_size=max_batch_size,
+            max_seq_len=max_seq_len,
+            device=self.device,
+            dtype=self.dtype,
+        )
+        self.scheduler = Scheduler(
+            self.kv_cache,
+            SchedulerConfig(
+                max_batch_size=max_batch_size,
+                max_tokens_per_step=max_tokens_per_step,
+            ),
+        )
+        self._next_req_id = 0
+        self._step_idx = 0
+
+    def add_request(
+        self,
+        prompt_ids: list[int],
+        sampling_params: SamplingParams,
+        *,
+        arrival_time: float | None = None,
+    ) -> Request:
+        req = Request(
+            req_id=self._next_req_id,
+            prompt_ids=list(prompt_ids),
+            sampling_params=sampling_params,
+            arrival_time=time.perf_counter() if arrival_time is None else arrival_time,
+        )
+        self._next_req_id += 1
+        self.scheduler.add_request(req)
+        return req
+
+    def has_unfinished(self) -> bool:
+        return self.scheduler.has_unfinished()
+
+    @torch.inference_mode()
+    def step(self, *, generator: torch.Generator | None = None) -> StepStats:
+        """Execute one iteration: schedule -> ragged forward -> sample -> evict finished."""
+        scheduled = self.scheduler.schedule()
+        if not scheduled:
+            raise RuntimeError("ServingEngine.step() called with no unfinished requests")
+
+        num_decode_tokens = sum(n for req, n in scheduled if req.is_decode)
+        num_prefill_tokens = sum(n for req, n in scheduled if req.is_prefill)
+
+        sync_device(self.device)
+        t0 = time.perf_counter()
+
+        batch = RaggedBatch.build(scheduled, device=self.device)
+        logits = self.model.forward_ragged(batch, self.kv_cache)  # [num_samples, V]
+
+        sampled_tokens: list[int] = []
+        sample_reqs = batch.metadata.sample_reqs
+        if sample_reqs:
+            if all(r.sampling_params.is_greedy for r in sample_reqs):
+                sampled_tokens = torch.argmax(logits, dim=-1).tolist()
+            else:
+                for row_idx, req in enumerate(sample_reqs):
+                    tok = sample_next_token(
+                        logits[row_idx : row_idx + 1],
+                        req.sampling_params,
+                        generator=generator,
+                    )
+                    sampled_tokens.append(int(tok.item()))
+
+        sync_device(self.device)
+        now = time.perf_counter()
+        step_ms = (now - t0) * 1000.0
+
+        finished = self.scheduler.post_step(
+            batch.metadata,
+            sampled_tokens,
+            eos_token_id=self.config.eos_token_id,
+            now=now,
+        )
+        stats = StepStats(
+            step_idx=self._step_idx,
+            num_reqs=batch.metadata.num_reqs,
+            num_tokens=batch.num_tokens,
+            num_prefill_tokens=num_prefill_tokens,
+            num_decode_tokens=num_decode_tokens,
+            num_sampled=len(sampled_tokens),
+            step_ms=step_ms,
+            finished_req_ids=[r.req_id for r in finished],
+        )
+        self._step_idx += 1
+        return stats
+
+    def run_all(
+        self, *, generator: torch.Generator | None = None
+    ) -> tuple[list[Request], list[StepStats]]:
+        """Run until all queued requests complete; returns requests sorted by req_id."""
+        trace: list[StepStats] = []
+        while self.has_unfinished():
+            trace.append(self.step(generator=generator))
+        completed = sorted(self.scheduler.completed, key=lambda r: r.req_id)
+        return completed, trace
